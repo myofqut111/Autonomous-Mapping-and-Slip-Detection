@@ -1,5 +1,7 @@
 # Mybot · 自主建图 + 打滑检测
 
+**v0.1.0**（`mybot_mapping 0.1.0` / `mybot_explore 0.2.19` / `mybot_slip 0.27.6`）· 发布说明见 [docs/RELEASE.md](docs/RELEASE.md)
+
 > ROS 2 Humble + Nav2 + slam_toolbox 的差速小车自主建图框架：
 > **进一个没建过图的场地，一条命令让它自己跑完、边跑边建图、收工自动存图**，
 > 并且**打滑时不让错误位姿写进地图**。
@@ -89,9 +91,8 @@ ros2 launch mybot_mapping mapping.launch.py with_console:=true
 
 | 文档 | 内容 |
 |---|---|
-| [docs/学习_自主建图.md](docs/学习_自主建图.md) | 五个概念、探索流程、参数直觉、排障表、自测十问 |
-| [docs/学习_打滑检测.md](docs/学习_打滑检测.md) | 三个证人、五条判据推导、冻结/扣除/回拉、自检三数、自测八问 |
-| [docs/自主探索命令手册.md](docs/自主探索命令手册.md) | 命令行速查 |
+| [docs/RELEASE.md](docs/RELEASE.md) | **v0.1.0 发布说明**：能力、实测数字、验证记录、已知限制 |
+| [docs/自主探索命令手册.md](docs/自主探索命令手册.md) | 命令行速查 + 打滑参数表（§4.10） |
 | [docs/自主探索_打滑与低矮障碍_方案.md](docs/自主探索_打滑与低矮障碍_方案.md) | 打滑与矮障碍的历史方案 |
 
 ## 已知边界
