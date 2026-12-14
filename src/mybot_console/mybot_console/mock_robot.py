@@ -17,13 +17,13 @@ import threading
 import time
 
 import rclpy
-from geometry_msgs.msg import (PoseWithCovarianceStamped, TransformStamped,
-                               Twist)
+from geometry_msgs.msg import (PoseStamped, PoseWithCovarianceStamped,
+                               TransformStamped, Twist)
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
 from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                        ReliabilityPolicy)
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import Float32, String
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
@@ -60,6 +60,15 @@ class MockRobot(Node):
         self.declare_parameter('battery_drain_per_min', 0.06)
         self.declare_parameter('scan_beams', 240)
         self.declare_parameter('max_range', 8.0)
+        # 打滑模拟：0=正常；1=轮子照转、车不动；0.3=轮子比实际多走 30%
+        # slip_after_s 让车先正常跑一段再打滑，方便对照前后差异。
+        self.declare_parameter('slip_ratio', 0.0)
+        self.declare_parameter('slip_after_s', 0.0)
+        # 打滑到什么时候结束（秒，0=一直滑）。用来模拟"踩过一段湿地又恢复正常"。
+        self.declare_parameter('slip_until_s', 0.0)
+        # 区域打滑（"冰面"）：进矩形就滑，出矩形恢复。格式 "x1,y1,x2,y2"，空=不启用。
+        self.declare_parameter('slip_zone', '')
+        self.declare_parameter('slip_zone_ratio', 0.0)
 
         self._tick_hz = max(1.0, float(self.get_parameter('tick_hz').value))
         self._scan_hz = max(0.5, float(self.get_parameter('scan_hz').value))
@@ -77,6 +86,27 @@ class MockRobot(Node):
                       float(self.get_parameter('start_y').value),
                       float(self.get_parameter('start_yaw').value))
         self._cmd = (0.0, 0.0)
+        self._odom_pose = tuple(self._pose)  # 轮子以为的位姿；打滑时会比真车多走
+        self._slip_ratio = min(1.0, max(0.0, float(
+            self.get_parameter('slip_ratio').value)))
+        self._slip_after_s = max(0.0, float(
+            self.get_parameter('slip_after_s').value))
+        self._slip_until_s = max(0.0, float(
+            self.get_parameter('slip_until_s').value))
+        # 冰面区：进矩形才滑；解析失败当作没设
+        self._slip_zone = None
+        zone_txt = str(self.get_parameter('slip_zone').value or '').strip()
+        if zone_txt:
+            try:
+                nums = [float(v) for v in zone_txt.split(',')]
+                if len(nums) == 4:
+                    self._slip_zone = (min(nums[0], nums[2]), min(nums[1], nums[3]),
+                                       max(nums[0], nums[2]), max(nums[1], nums[3]))
+            except ValueError:
+                self.get_logger().warn('slip_zone 解析失败（要 x1,y1,x2,y2）：%s' % zone_txt)
+        self._slip_zone_ratio = min(1.0, max(0.0, float(
+            self.get_parameter('slip_zone_ratio').value)))
+        self._started_at = time.monotonic()
         self._goal = None
         self._last_tick = time.monotonic()
 
@@ -101,11 +131,17 @@ class MockRobot(Node):
         self._local_inflate = max(1, int(round(0.20 / self._resolution)))
         self._tf_pub = TransformBroadcaster(self)
         self._tf_static_pub = StaticTransformBroadcaster(self)
-        self._odom_pub = self.create_publisher(Odometry, 'odom', _sensor_qos())
-        self._scan_pub = self.create_publisher(
-            LaserScan, 'scan', _sensor_qos())
+        # 假车的 odom/scan/imu 用 RELIABLE（深度 10）：真车那几条话题是可靠发布，
+        # slip_node/scan_match_odom/EKF 都按默认 RELIABLE 订阅；假车若用 BEST_EFFORT，
+        # 订阅端会报 incompatible QoS 收不到，建图链路直接就断（2026-12-14 实测）。
+        self._odom_pub = self.create_publisher(Odometry, 'odom', 10)
+        self._scan_pub = self.create_publisher(LaserScan, 'scan', 10)
         self._map_pub = self.create_publisher(
             OccupancyGrid, 'map', _latched_qos())
+        self._imu_pub = self.create_publisher(Imu, 'imu', 10)
+        # 真值位姿（沙盒裁判用）：/tf 链够用，但直接给一条 topic 省得解析 TF
+        self._gt_pub = self.create_publisher(
+            PoseStamped, '/sim/ground_truth', 10)
         self._battery_pub = self.create_publisher(
             Float32, 'battery/voltage', 10)
         # 假车不是执行器：用它自己的主题，别占 /patrol/execution/status。
@@ -359,9 +395,20 @@ class MockRobot(Node):
                         self._nav_state = 'done'
             else:
                 vx, wz = self._cmd
+            # 打滑：真车只走 (1-ratio)，轮子仍按指令积分 → /odom 与 /scan 对不上，
+            # 正好喂给 mybot_slip 的"轮子在转、车没动"判据。
+            elapsed = time.monotonic() - self._started_at
+            slipping = elapsed >= self._slip_after_s
+            if slipping and self._slip_until_s > 0.0 and elapsed > self._slip_until_s:
+                slipping = False
+            ratio = self._slip_ratio if slipping else 0.0
+            if self._slip_zone is not None and self._slip_zone_ratio > 0.0:
+                zx1, zy1, zx2, zy2 = self._slip_zone
+                if zx1 <= self._pose[0] <= zx2 and zy1 <= self._pose[1] <= zy2:
+                    ratio = max(ratio, self._slip_zone_ratio)
             new_pose, hit = mock_world.step_guarded(
-                self._pose, vx, wz, dt, self._blocked, self._w, self._h,
-                self._resolution, self._meta['origin_x'],
+                self._pose, vx * (1.0 - ratio), wz, dt, self._blocked, self._w,
+                self._h, self._resolution, self._meta['origin_x'],
                 self._meta['origin_y'])
             if hit and (abs(vx) > 1e-6 or abs(wz) > 1e-6):
                 # 撞上了：先按真实导航的做法重新规划（假车也不能一撞就死），
@@ -379,10 +426,14 @@ class MockRobot(Node):
                         self._path = []
             self._pose = new_pose
             pose = self._pose
+            # 轮子版本：撞停也照转（这才是真车打滑的样子），不做碰撞检查
+            self._odom_pose = mock_world.step(self._odom_pose, vx, wz, dt)
 
         stamp = self.get_clock().now().to_msg()
         self._publish_tf(stamp, pose)
-        self._publish_odom(stamp, pose, vx, wz)
+        self._publish_odom(stamp, self._odom_pose, vx, wz)
+        self._publish_imu(stamp, wz)
+        self._publish_ground_truth(stamp, pose)
         self._publish_amcl(stamp, pose)
 
     def _publish_tf(self, stamp, pose):
@@ -421,6 +472,35 @@ class MockRobot(Node):
         odom.twist.twist.angular.z = float(wz)
         self._odom_pub.publish(odom)
 
+    def _publish_imu(self, stamp, wz):
+        """假 IMU：只给角速度 + 加速度，姿态不提供（和真实车的 MPU6050 一致）。
+
+        打滑检测的窗口判据里有一条"IMU 超过 100 ms 没数据 → 这一窗不判"，
+        沙盒里没有 IMU 会让所有窗口被判无效、状态永远停在 normal。
+        这里只补最必要的两路：angular_velocity.z（车体真角速度）和
+        linear_acceleration.z≈9.81（静止时的重力），姿态协方差置 -1 表示无效。
+        """
+        msg = Imu()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'base_link'
+        msg.angular_velocity.z = float(wz)
+        # 一点点噪声，让 acc_rms 类判据不至于恒为 0
+        msg.linear_acceleration.z = 9.81 + 0.02 * math.sin(stamp.sec + stamp.nanosec * 1e-9)
+        msg.orientation_covariance[0] = -1.0
+        self._imu_pub.publish(msg)
+
+    def _publish_ground_truth(self, stamp, pose):
+        """真值位姿：只给沙盒裁判用，不参与控制。"""
+        msg = PoseStamped()
+        msg.header.stamp = stamp
+        msg.header.frame_id = 'map'
+        msg.pose.position.x = float(pose[0])
+        msg.pose.position.y = float(pose[1])
+        quat = mock_world.quaternion_of_yaw(pose[2])
+        msg.pose.orientation.z = quat['z']
+        msg.pose.orientation.w = quat['w']
+        self._gt_pub.publish(msg)
+
     def _publish_amcl(self, stamp, pose):
         """假装 AMCL 报了定位。协方差给个 0.02（约 14 cm 标准差）。"""
         msg = PoseWithCovarianceStamped()
@@ -454,11 +534,14 @@ class MockRobot(Node):
         scan.header.stamp = self.get_clock().now().to_msg()
         scan.header.frame_id = 'laser_frame'
         scan.angle_min = fields['angle_min']
-        # 用 angle_min + increment*(N-1) 反算，而不是拿 angles[-1]：两者浮点上
-        # 有时差一点点，部分消费者会报 "angle_max inconsistent" 警告。
+        # 顺序不能换：先写 angle_increment 再算 angle_max。原来 angle_max 用的是
+        # 还没赋值的 scan.angle_increment（默认 0.0）→ angle_max == angle_min，
+        # karto 按 (max-min)/res + 1 算出"每条扫描应有 1 个读数"，slam_toolbox
+        # 把每条 240 束的扫描全拒掉（LaserRangeScan contains 240 range readings,
+        # expected 1），/map 永远不发布。
+        scan.angle_increment = fields['angle_increment']
         scan.angle_max = (scan.angle_min
                           + scan.angle_increment * (len(fields['ranges']) - 1))
-        scan.angle_increment = fields['angle_increment']
         scan.range_min = fields['range_min']
         scan.range_max = fields['range_max']
         scan.ranges = fields['ranges']

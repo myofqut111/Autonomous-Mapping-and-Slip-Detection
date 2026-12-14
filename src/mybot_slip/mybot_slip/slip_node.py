@@ -76,6 +76,9 @@ class SlipNode(Node):
         self.declare_parameter('action_topic', '/slip/action')
         self.declare_parameter('report_topic', '/slip/report')
         self.declare_parameter('debug_period_s', 5.0)   # 0 = 不打采样日志
+        # 每窗一行明细（t0/dt/valid/warmup/cov/denc/判定）。默认关：
+        # 排查"为什么一直 normal"时打开，能一眼看出是窗口被跳过还是判据没触发。
+        self.declare_parameter('debug_windows', False)
         self.declare_parameter('use_header_stamp', False)  # 默认按接收时间切窗（各话题时钟可能不一致）
         self.declare_parameter('max_stamp_offset', 2.0)   # 时间戳与本机差超过它就当不可信
         self.declare_parameter('pause_on_suspect', False)  # 已废弃：方案 §10.1 不允许停建图
@@ -123,6 +126,8 @@ class SlipNode(Node):
         self.declare_parameter('set_pose_timeout_s', 0.25)
         self.declare_parameter('fit_residual_scale', 0.05)
         self.declare_parameter('odom_guard_out', '/odom_guarded')
+        # 沙盒里没有 EKF，没人订阅是正常的；置 false 只关掉那条 10 s 一次的 ERROR
+        self.declare_parameter('guard_warn_enabled', True)
         # 由守门节点接管 odom→base_link（开启时 EKF 的 publish_tf 必须关掉）
         self.declare_parameter('odom_guard_publish_tf', False)
         self.declare_parameter('covariance_position_factor', 100.0)
@@ -810,6 +815,20 @@ class SlipNode(Node):
                     win['acc_rms'] = math.sqrt(
                         sum(d * d for d in devs) / len(devs))
             verdict = self._evaluate(win)
+            if self.p('debug_windows'):
+                self.get_logger().info(
+                    '窗 t0=%.2f dt=%.2f valid=%s warmup=%s cov=%.2f '
+                    'denc=%.3f scan_ok=%s dx=%s 判定=%s usable=%s 原因=%s' % (
+                        float(win.get('t0') or 0.0), float(win.get('dt') or 0.0),
+                        win.get('valid'), win.get('warmup'),
+                        float(win.get('cmd_coverage', -1.0)),
+                        float(win.get('denc') or 0.0),
+                        win.get('scan_ok'),
+                        ('%.3f' % float((verdict.get('detail') or {})
+                                        .get('fit', {}).get('dx') or 0.0))
+                        if (verdict.get('detail') or {}).get('fit') else '无',
+                        verdict.get('type'), verdict.get('usable'),
+                        win.get('reason') or '-'))
             if verdict.get('slip'):
                 self._suspect_until = now + float(self.p('suspect_hold_s'))
                 # 记下这一段"位姿不可信"的时间，延迟门控据此丢缓冲里的帧
@@ -1317,8 +1336,11 @@ class SlipNode(Node):
     def _call_set_pose(self, x, y, yaw, quality):
         """直接告诉 EKF 新位姿（robot_localization 的 /set_pose 服务）。"""
         try:
+            # 延迟导入必须放在 if 外面：放里面时第一次调用建好 client，第二次
+            # 跳过 if 分支，名字 SetPose 在函数里没绑定过 → UnboundLocalError：
+            # local variable 'SetPose' referenced before assignment
+            from robot_localization.srv import SetPose
             if self._set_pose_cli is None:
-                from robot_localization.srv import SetPose  # 延迟导入
                 self._set_pose_cli = self.create_client(
                     SetPose, str(self.p('set_pose_service')))
             cli = self._set_pose_cli
@@ -1327,7 +1349,6 @@ class SlipNode(Node):
                                        % self.p('set_pose_service'))
                 self._set_pose_done = False
                 return
-            from geometry_msgs.msg import PoseWithCovarianceStamped
             req = SetPose.Request()
             req.pose.header.stamp = self.get_clock().now().to_msg()
             req.pose.header.frame_id = 'odom'
@@ -1833,7 +1854,7 @@ class SlipNode(Node):
                                fit.get('dx') or 0.0, fit.get('dy') or 0.0))
             else:
                 fit_txt = '配准 无'
-            if self.odom_guard is not None:
+            if self.odom_guard is not None and self.p('guard_warn_enabled'):
                 subs = self.odom_guard.subscriber_count()
                 if subs == 0:
                     # 只在启动时报一次等于没人看得见——1841 那轮就是保护根本没接上、
